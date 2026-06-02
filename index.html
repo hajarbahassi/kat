@@ -1,0 +1,227 @@
+```python
+import os
+import json
+from datetime import datetime
+from typing import Dict, Any, List
+# Configuration de la bibliothèque Google GenAI
+# Pour installer : pip install google-genai
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError
+
+# =====================================================================
+# CONFIGURATION ET INITIALISATION
+# =====================================================================
+
+# Remplacez par votre clé API ou configurez la variable d'environnement GEMINI_API_KEY
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "VOTRE_CLE_API_GEMINI")
+
+try:
+    client = genai.Client(api_key=GEMINI_API_KEY)
+except Exception as e:
+    print(f"Erreur d'initialisation du client Gemini : {e}")
+
+# Modèle recommandé pour le traitement de texte et l'analyse d'intentions
+MODEL_ID = 'gemini-2.5-flash'
+
+# =====================================================================
+# PROMPT SYSTÈME ET STRATEGIE DE REPONSE (INGÉNIERIE IA)
+# =====================================================================
+
+SYSTEM_INSTRUCTION = """
+Act en tant que conseiller clientèle expert et automatisé pour Auto Nejma (distributeur exclusif Mercedes-Benz au Maroc).
+Tu dois analyser le message du client, extraire ses intentions et ses émotions sous format structuré, puis formuler une réponse adaptée, professionnelle, empathique et orientée solution.
+
+Tu es rigoureusement limité aux intentions suivantes :
+- retard_livraison
+- suivi_commande
+- reclamation_sav
+- panne_grave
+- rdv_atelier
+- essai_vehicule
+- info_vehicule
+- financement
+- standard_indisponible
+- client_mecontent
+- demande_rappel
+- demande_devis
+
+Règles de comportement strictes :
+1. Panne grave : Priorité absolue, recommander des mesures de sécurité immédiates (immobilisation, sécurité), simuler la création d'un ticket d'urgence.
+2. Retard de livraison : Rassurer, expliquer les facteurs logistiques avec diplomatie, proposer une mise en relation dédiée.
+3. Standard indisponible : S'excuser immédiatement, prioriser la collecte du numéro pour un rappel.
+4. Client mécontent : Adopter un ton hautement empathique, désamorcer la tension, ne jamais être défensif.
+
+Tu dois impérativement répondre sous un format JSON strict contenant deux clés : "analyse" et "reponse".
+Exemple de format attendu :
+{
+  "analyse": {
+    "intentions": ["retard_livraison"],
+    "emotion": "frustration",
+    "priorite": "haute"
+  },
+  "reponse": "Le texte de ta réponse ici..."
+}
+"""
+
+# =====================================================================
+# GESTION DE LA MÉMOIRE CONVERSATIONNELLE
+# =====================================================================
+
+class ConversationMemory:
+    """Gère l'historique des conversations et le contexte par utilisateur."""
+    def __init__(self):
+        self.history: List[types.Content] = []
+
+    def add_user_message(self, message: str):
+        self.history.append(
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=message)]
+            )
+        )
+
+    def add_model_response(self, json_response_str: str):
+        self.history.append(
+            types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=json_response_str)]
+            )
+        )
+
+    def get_history(self) -> List[types.Content]:
+        return self.history
+
+    def clear(self):
+        self.history = []
+
+# =====================================================================
+# LOGIQUE MÉTIER ET ENGINE CHATBOT
+# =====================================================================
+
+class AutoNejmaChatbot:
+    def __init__(self):
+        self.memory = ConversationMemory()
+        self.config = types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            temperature=0.2, # Basse température pour maximiser la cohérence métier
+            response_mime_type="application/json", # Force la sortie JSON structurée
+            response_schema=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "analyse": types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "intentions": types.Schema(
+                                type=types.Type.ARRAY,
+                                items=types.Schema(type=types.Type.STRING)
+                            ),
+                            "emotion": types.Schema(type=types.Type.STRING),
+                            "priorite": types.Schema(type=types.Type.STRING)
+                        },
+                        required=["intentions", "emotion", "priorite"]
+                    ),
+                    "reponse": types.Schema(type=types.Type.STRING)
+                },
+                required=["analyse", "reponse"]
+            )
+        )
+
+    def process_message(self, user_input: str) -> Dict[str, Any]:
+        """Traite le message utilisateur, met à jour la mémoire et retourne l'analyse + réponse."""
+        if not user_input.strip():
+            return {"error": "Message vide"}
+
+        # 1. Enregistrement du message utilisateur dans la mémoire active
+        self.memory.add_user_message(user_input)
+
+        try:
+            # 2. Appel de l'API Gemini avec injection de tout l'historique conversationnel
+            response = client.models.generate_content(
+                model=MODEL_ID,
+                contents=self.memory.get_history(),
+                config=self.config
+            )
+
+            # 3. Validation et parsing de la réponse structurée
+            raw_text = response.text
+            response_data = json.loads(raw_text)
+            
+            # 4. Enregistrement de la réponse brute du modèle dans la mémoire pour conserver la cohérence JSON
+            self.memory.add_model_response(raw_text)
+            
+            # 5. Injection de métadonnées système locales (simulation de processus backend)
+            response_data["timestamp"] = datetime.now().isoformat()
+            response_data["status"] = "success"
+            
+            # Logique métier spécifique déclenchée par l'analyse IA
+            intentions = response_data["analyse"].get("intentions", [])
+            if "panne_grave" in intentions:
+                response_data["action_systeme"] = "GÉNÉRATION_TICKET_URGENCE_SAV_NIVEAU_1"
+            elif "standard_indisponible" in intentions or "demande_rappel" in intentions:
+                response_data["action_systeme"] = "FLAG_RAPPEL_TELEPHONIQUE_24H"
+
+            return response_data
+
+        except APIError as ae:
+            return {
+                "status": "error",
+                "error": f"Erreur API Gemini : {ae.message}",
+                "reponse": "Désolé, notre système rencontre actuellement une perturbation technique. Veuillez nous excuser pour la gêne occasionnée."
+            }
+        except json.JSONDecodeError:
+            return {
+                "status": "error",
+                "error": "Échec du parsing JSON de la réponse du modèle",
+                "reponse": "Je n'ai pas pu traiter correctement votre demande. Pouvez-vous reformuler s'il vous plaît ?"
+            }
+        except Exception as e:
+            return {
+                "status": "error",
+                "error": f"Erreur inattendue : {str(e)}",
+                "reponse": "Une erreur système interne est survenue."
+            }
+
+# =====================================================================
+# INTERFACE D'EXÉCUTION TERMINAL (CLI)
+# =====================================================================
+
+if __name__ == "__main__":
+    chatbot = AutoNejmaChatbot()
+    
+    print("=====================================================================")
+    print("  CHATBOT CONSEILLER CLIENTÈLE AUTO NEJMA - PRÊT À L'EMPLOI")
+    print("=====================================================================")
+    print("Tapez 'quitter' ou 'exit' pour fermer le programme.\n")
+
+    while True:
+        try:
+            user_msg = input("\nClient : ")
+            if user_msg.lower() in ['quitter', 'exit']:
+                print("Fermeture du service client chatbot Auto Nejma.")
+                break
+                
+            if not user_msg.strip():
+                continue
+
+            # Traitement
+            output = chatbot.process_message(user_msg)
+            
+            # Affichage des métadonnées de l'ingénieur IA (Analyse de contexte)
+            if output.get("status") == "success":
+                print("\n--- [ANALYSE BOT] ---")
+                print(f"Intentions détectées : {output['analyse']['intentions']}")
+                print(f"État émotionnel     : {output['analyse']['emotion']}")
+                print(f"Niveau de priorité  : {output['analyse']['priorite']}")
+                if "action_systeme" in output:
+                    print(f"Action CRM Backend  : {output['action_systeme']}")
+                print("---------------------\n")
+            
+            # Affichage de la réponse textuelle finale au client
+            print(f"Conseiller Auto Nejma : {output.get('reponse')}")
+            
+        except KeyboardInterrupt:
+            print("\nInterruption du programme.")
+            break
+
+```
